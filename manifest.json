@@ -3,9 +3,9 @@
   "loading_order": 20,
   "requires": [],
   "optional": [],
-  "js": "index-v020.js?v=071",
+  "js": "index-v020.js?v=072",
   "css": "style-v020.css?v=071",
   "author": "Dio",
-  "version": "0.7.1",
+  "version": "0.7.2",
   "homePage": "https://github.com/diyigeddz/sillytavern-theatre-vault"
 }

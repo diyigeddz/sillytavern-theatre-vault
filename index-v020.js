@@ -1603,7 +1603,7 @@
 
         row.append(open, insert, body);
         open.addEventListener('click', () => toggleExpandedRow(row, item.id));
-        insert.addEventListener('click', () => insertIntoPrompt(item.content, insert));
+        insert.addEventListener('click', () => insertIntoPrompt(item.content, insert, item.title));
         togglePlayed.addEventListener('click', () => void toggleState(item, row, 'played'));
         favorite.addEventListener('click', () => void toggleState(item, row, 'favorite'));
         edit.addEventListener('click', () => openEditor(item));
@@ -1666,7 +1666,7 @@
         }
     }
 
-    function insertIntoPrompt(content, button) {
+    function insertIntoPrompt(content, button, title) {
         if (pendingInsertTimer || saving || loading) return;
         const textarea = document.querySelector('#send_textarea')
             || document.querySelector('#send_form textarea')
@@ -1688,6 +1688,15 @@
         textarea.dispatchEvent(new Event('change', { bubbles: true }));
         const caret = before.length + leftGap.length + content.length;
         textarea.setSelectionRange?.(caret, caret);
+
+        // A companion can match this local hint to the exact text when sent.
+        // Do not change the prompt or include the vault record in the event.
+        if (title?.trim() && title.trim() !== '未命名小剧场') {
+            textarea.dispatchEvent(new CustomEvent('theatre-vault:inserted', {
+                bubbles: true,
+                detail: { title: title.trim() },
+            }));
+        }
 
         if (button) {
             button.disabled = true;
@@ -1842,7 +1851,7 @@
             observer.observe(document.body, { childList: true, subtree: true });
             setTimeout(() => observer.disconnect(), 30000);
         }
-        console.info(`[${EXTENSION_ID}] ready v0.7.1`);
+        console.info(`[${EXTENSION_ID}] ready v0.7.2`);
     }
 
     if (document.readyState === 'loading') {
