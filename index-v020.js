@@ -18,6 +18,15 @@
     const DRAG_START_DISTANCE = 3;
     const MOBILE_EDGE_GAP = 10;
 
+    const DRAFT_PREFIX = DB_NAME + '-draft-v1:';
+    const RESUME_KEY = DRAFT_PREFIX + 'resume';
+    let mode = 'quick';
+    let savedCount = 0;
+    let saving = false;
+    let loading = false;
+    let lastDeleted = null;
+    let oldestFirst = false;
+    let draftError = false;
     let dbPromise;
     let useFallbackStorage = false;
     let items = [];
@@ -176,12 +185,10 @@
     }
 
     function readFallbackItems() {
-        try {
-            const parsed = JSON.parse(localStorage.getItem(FALLBACK_KEY) || '[]');
-            return Array.isArray(parsed) ? parsed : [];
-        } catch {
-            return [];
-        }
+        // Do not overwrite an unreadable backup with an empty list on the next write.
+        const parsed = JSON.parse(localStorage.getItem(FALLBACK_KEY) || '[]');
+        if (!Array.isArray(parsed)) throw new Error('Invalid fallback storage');
+        return parsed;
     }
 
     function writeFallbackItems(nextItems) {
@@ -204,56 +211,44 @@
         }
     }
 
-    async function putItem(item) {
-        if (useFallbackStorage) {
-            const stored = readFallbackItems();
-            const index = stored.findIndex(entry => entry.id === item.id);
-            if (index >= 0) stored[index] = item;
-            else stored.push(item);
-            writeFallbackItems(stored);
-            return item;
-        }
-        try {
-            const db = await openDatabase();
-            return await new Promise((resolve, reject) => {
-                const request = db.transaction(STORE_NAME, 'readwrite').objectStore(STORE_NAME).put(item);
-                request.onsuccess = () => resolve(item);
-                request.onerror = () => reject(request.error);
-            });
-        } catch (error) {
-            useFallbackStorage = true;
-            console.warn(`[${EXTENSION_ID}] Save fell back to localStorage`, error);
-            return putItem(item);
-        }
+    // Once a store has been selected on open, a failed write must not silently
+    // switch to a different database. Clear the editor only after commit.
+    async function commitChanges(write) {
+        const db = await openDatabase();
+        return new Promise((resolve, reject) => {
+            const tx = db.transaction(STORE_NAME, 'readwrite');
+            tx.oncomplete = () => resolve();
+            tx.onabort = () => reject(tx.error || new Error('Transaction aborted'));
+            try {
+                write(tx.objectStore(STORE_NAME));
+            } catch (error) {
+                tx.abort();
+                reject(error);
+            }
+        });
     }
 
-    async function putItems(nextItems) {
-        if (!nextItems.length) return [];
+    async function putItem(item) {
+        await putItems([item]);
+    }
+
+    async function putItems(nextItems, insertOnly = false) {
+        if (!nextItems.length) return;
         if (useFallbackStorage) {
-            const stored = readFallbackItems();
+            const stored = new Map(readFallbackItems().map(item => [item.id, item]));
             for (const item of nextItems) {
-                const index = stored.findIndex(entry => entry.id === item.id);
-                if (index >= 0) stored[index] = item;
-                else stored.push(item);
+                if (insertOnly && stored.has(item.id)) throw new Error('Duplicate scene ID');
+                stored.set(item.id, item);
             }
-            writeFallbackItems(stored);
-            return nextItems;
+            writeFallbackItems([...stored.values()]);
+            return;
         }
-        try {
-            const db = await openDatabase();
-            return await new Promise((resolve, reject) => {
-                const transaction = db.transaction(STORE_NAME, 'readwrite');
-                const store = transaction.objectStore(STORE_NAME);
-                for (const item of nextItems) store.put(item);
-                transaction.oncomplete = () => resolve(nextItems);
-                transaction.onerror = () => reject(transaction.error);
-                transaction.onabort = () => reject(transaction.error || new Error('Batch save aborted'));
-            });
-        } catch (error) {
-            useFallbackStorage = true;
-            console.warn(`[${EXTENSION_ID}] Batch save fell back to localStorage`, error);
-            return putItems(nextItems);
-        }
+        await commitChanges(store => {
+            for (const item of nextItems) {
+                if (insertOnly) store.add(item);
+                else store.put(item);
+            }
+        });
     }
 
     async function removeItem(id) {
@@ -261,18 +256,7 @@
             writeFallbackItems(readFallbackItems().filter(item => item.id !== id));
             return;
         }
-        try {
-            const db = await openDatabase();
-            return await new Promise((resolve, reject) => {
-                const request = db.transaction(STORE_NAME, 'readwrite').objectStore(STORE_NAME).delete(id);
-                request.onsuccess = () => resolve();
-                request.onerror = () => reject(request.error);
-            });
-        } catch (error) {
-            useFallbackStorage = true;
-            console.warn(`[${EXTENSION_ID}] Delete fell back to localStorage`, error);
-            return removeItem(id);
-        }
+        await commitChanges(store => store.delete(id));
     }
 
     function formatDate(value) {
@@ -303,7 +287,11 @@
 
     function toast(message, kind = 'ok') {
         const node = createElement('div', `tv-toast tv-toast-${kind}`, message);
-        document.body.appendChild(node);
+        node.setAttribute('role', 'status');
+        node.style.pointerEvents = 'none';
+        const host = ui.overlay?.open ? ui.overlay : document.body;
+        host.querySelector('.tv-toast')?.remove();
+        host.appendChild(node);
         requestAnimationFrame(() => node.classList.add('is-visible'));
         setTimeout(() => {
             node.classList.remove('is-visible');
@@ -343,7 +331,11 @@
         const importButton = makeButton('导入备份', '导入备份', 'tv-menu-item');
         const exportButton = makeButton('导出备份', '导出全部小剧场', 'tv-menu-item');
         const resetPositionButton = makeButton('恢复窗口居中', '恢复悬浮窗默认位置', 'tv-menu-item');
-        menu.append(importButton, exportButton, resetPositionButton);
+        const batchButton = makeButton('批量新增', '批量新增', 'tv-menu-item');
+        const discardButton = makeButton('放弃草稿', '清除当前草稿', 'tv-menu-item');
+        const undoButton = makeButton('撤销上次删除', '撤销上次删除', 'tv-menu-item');
+        const orderButton = makeButton('最早收录优先', '切换收录顺序', 'tv-menu-item');
+        menu.append(batchButton, undoButton, discardButton, orderButton, importButton, exportButton, resetPositionButton);
         menuWrap.append(menuButton, menu);
         const closeButton = makeButton('×', '关闭', 'tv-icon-button');
         headerActions.append(addButton, menuWrap, closeButton);
@@ -365,10 +357,13 @@
             new Option('状态', ''),
             new Option('没玩', 'unplayed'),
             new Option('玩过', 'played'),
+            new Option('收藏', 'favorite'),
         );
         tools.append(search, categoryFilter, statusFilter);
 
         const main = createElement('main', 'tv-main');
+        // The tools row disappears in the editor. Keep the scroll area in the flexible track.
+        main.style.gridRow = '4';
         const list = createElement('div', 'tv-list');
 
         const editor = createElement('form', 'tv-editor');
@@ -378,10 +373,11 @@
         const categoryOptions = document.createElement('datalist');
         categoryOptions.id = 'tv-category-options';
         const editorActions = createElement('div', 'tv-editor-actions');
-        const cancelEdit = makeButton('取消', '取消编辑', 'tv-button tv-muted', 'button');
+        const cancelEdit = makeButton('返回', '保留草稿并返回', 'tv-button tv-muted');
         const addDraft = makeButton('＋ 再加一篇', '继续添加小剧场', 'tv-button tv-add-draft', 'button');
         const saveEdit = makeButton('保存全部', '保存小剧场', 'tv-button tv-accent', 'submit');
-        editorActions.append(cancelEdit, addDraft, saveEdit);
+        const saveExit = makeButton('保存并退出', '保存并退出', 'tv-button tv-muted');
+        editorActions.append(cancelEdit, addDraft, saveExit, saveEdit);
         editor.append(editorTitle, draftList, categoryOptions, editorActions);
 
         const fileInput = document.createElement('input');
@@ -413,13 +409,17 @@
             draftList,
             addDraft,
             saveEdit,
+            saveExit,
+            batchButton,
             fileInput,
         };
 
         closeButton.addEventListener('click', closeVault);
         overlay.addEventListener('cancel', event => {
             event.preventDefault();
-            closeVault();
+            if (!menu.hidden) menu.hidden = true;
+            else if (!editor.hidden) cancelEditor();
+            else closeVault();
         });
         overlay.addEventListener('click', event => {
             if (event.target === overlay) closeVault();
@@ -431,8 +431,37 @@
         addButton.addEventListener('click', () => openEditor());
         menuButton.addEventListener('click', event => {
             event.stopPropagation();
+            if (saving || loading || pendingInsertTimer) return;
+            batchButton.hidden = importButton.hidden = orderButton.hidden = !editor.hidden;
+            undoButton.hidden = !editor.hidden || !lastDeleted;
+            discardButton.hidden = editor.hidden;
             menu.hidden = !menu.hidden;
         });
+        batchButton.addEventListener('click', () => {
+            menu.hidden = true;
+            openEditor(null, 'batch');
+        });
+        undoButton.addEventListener('click', () => {
+            menu.hidden = true;
+            void undoDelete();
+        });
+        discardButton.addEventListener('click', () => {
+            menu.hidden = true;
+            if (!saving && window.confirm('放弃本次未保存的内容？已入库的小剧场不会被删除。')) {
+                forgetDraft();
+                clearEditor();
+                showView('list');
+            }
+        });
+        orderButton.addEventListener('click', () => {
+            menu.hidden = true;
+            oldestFirst = !oldestFirst;
+            orderButton.textContent = oldestFirst ? '最近更新优先' : '最早收录优先';
+            visibleLimit = PAGE_SIZE;
+            renderList();
+            list.scrollTop = 0;
+        });
+        saveExit.addEventListener('click', event => void saveEditor(event, false));
         importButton.addEventListener('click', () => {
             menu.hidden = true;
             fileInput.click();
@@ -448,7 +477,7 @@
         fileInput.addEventListener('change', importBackup);
         cancelEdit.addEventListener('click', cancelEditor);
         addDraft.addEventListener('click', addEditorDraft);
-        editor.addEventListener('submit', saveEditor);
+        editor.addEventListener('submit', event => void saveEditor(event, mode === 'quick'));
         search.addEventListener('input', () => {
             visibleLimit = PAGE_SIZE;
             clearTimeout(searchTimer);
@@ -471,6 +500,7 @@
         globalThis.visualViewport?.addEventListener('resize', refitForViewport, { passive: true });
         document.addEventListener('keydown', event => {
             if (event.key !== 'Escape' || !overlay.classList.contains('is-open')) return;
+            event.preventDefault();
             if (!menu.hidden) menu.hidden = true;
             else if (!editor.hidden) cancelEditor();
             else closeVault();
@@ -497,7 +527,7 @@
     }
 
     function handleLauncherActivation(event) {
-        if (!eventCameFromLauncher(event)) return;
+        if (!eventCameFromLauncher(event) || loading || ui.overlay?.open) return;
         const now = Date.now();
         if (now - lastLauncherActivation < 350) return;
         lastLauncherActivation = now;
@@ -538,6 +568,8 @@
         buildUi();
         showView('list');
         setVaultOpen(true);
+        loading = true;
+        ui.addButton.disabled = true;
         ui.count.textContent = '读取中…';
         try {
             items = await getAllItems();
@@ -546,39 +578,155 @@
             console.error(`[${EXTENSION_ID}]`, error);
             toast('仓库读取失败，请稍后重试', 'error');
         }
+        loading = false;
+        ui.addButton.disabled = false;
         refreshCategories();
         renderList();
+        if (ui.overlay.classList.contains('is-open')) resumeEditor();
     }
 
     function closeVault() {
-        if (!ui.overlay) return;
+        if (!ui.overlay || saving) return;
+        if (!ui.editor.hidden && !leaveEditor()) return;
         ui.menu.hidden = true;
-        clearEditor();
         showView('list');
         setVaultOpen(false);
     }
 
     function showView(view) {
         if (!ui.list) return;
+        ui.menu.hidden = true;
         ui.addButton.hidden = view === 'editor';
+        // The add button's display:grid can override the native hidden attribute.
+        if (ui.addButton.hidden) ui.addButton.style.display = 'none';
+        else ui.addButton.style.removeProperty('display');
         ui.tools.hidden = view !== 'list';
         ui.list.hidden = view !== 'list';
         ui.editor.hidden = view !== 'editor';
         if (view === 'list') renderList();
     }
 
-    function openEditor(item = null) {
+    function draftKey() {
+        return DRAFT_PREFIX + (editingId ? 'edit:' + editingId : mode);
+    }
+
+    function draftHasText(draft) {
+        return Boolean(draft.title.trim() || draft.content.trim() || draft.category.trim());
+    }
+
+    function headingOf(content) {
+        const first = content.trimStart().split(/\r?\n/, 1)[0];
+        return first.match(/^#{1,6}[ \t]+(.+)$/)?.[1].replace(/[ \t]+#+$/, '').trim().slice(0, 120) || '';
+    }
+
+    function rememberEditor(active) {
+        try {
+            if (active) sessionStorage.setItem(RESUME_KEY, JSON.stringify({ mode, editingId }));
+            else sessionStorage.removeItem(RESUME_KEY);
+        } catch {
+            // Manual recovery through the same entry remains possible.
+        }
+    }
+
+    function resumeEditor() {
+        let state;
+        try {
+            state = JSON.parse(sessionStorage.getItem(RESUME_KEY));
+        } catch { return; }
+        if (!state) return;
+        rememberEditor(false);
+        const item = state.editingId && items.find(row => row.id === state.editingId);
+        if (state.editingId && !item) return;
+        openEditor(item || null, state.mode, false);
+    }
+
+    function forgetDraft() {
+        try {
+            localStorage.removeItem(draftKey());
+        } catch {
+            toast('浏览器无法清除暂存，请留意旧草稿', 'error');
+        }
+        rememberEditor(false);
+    }
+
+    function readDrafts() {
+        try {
+            const saved = JSON.parse(localStorage.getItem(draftKey()));
+            if (!Array.isArray(saved) || saved.length === 0 ||
+                saved.length > (mode === 'batch' ? MAX_BATCH_DRAFTS : 1)) return null;
+            if (!saved.every(d => d && ['key', 'title', 'content', 'category']
+                .every(k => typeof d[k] === 'string'))) return null;
+            // A tab may have been killed after commit but before draft cleanup.
+            const pending = saved.filter(d => !items.some(x =>
+                x.id === (editingId || d.key) && x.content === d.content &&
+                x.title === (d.title.trim() || '未命名小剧场') &&
+                tagsInputValue(x) === tagsInputValue({ tags: normalizeTags(d.category) })));
+            if (pending.some(draftHasText)) {
+                // A new draft must never replace an existing item after a stale tab reloads.
+                for (const draft of pending) {
+                    if (!editingId && items.some(item => item.id === draft.key)) draft.key = makeId();
+                }
+                return pending;
+            }
+            forgetDraft();
+        } catch { /* Storage is optional. A failed write is surfaced below. */ }
+        return null;
+    }
+
+    // Synchronous on input, including paste. The mobile tab may disappear
+    // before a debounced timer or a pagehide callback gets a chance to run.
+    function persistDrafts() {
+        if (!editorDrafts.length) return true;
+        const original = editingId && items.find(item => item.id === editingId);
+        const first = editorDrafts[0];
+        const unchanged = original && original.title === first.title &&
+            original.content === first.content && tagsInputValue(original) === first.category;
+        try {
+            if (!unchanged && editorDrafts.some(draftHasText)) {
+                localStorage.setItem(draftKey(), JSON.stringify(editorDrafts));
+            } else {
+                localStorage.removeItem(draftKey());
+            }
+            draftError = false;
+            return true;
+        } catch {
+            if (!draftError) toast('草稿暂存失败，请先保存再切屏', 'error');
+            draftError = true;
+            return false;
+        } finally {
+            updateEditorTitle();
+        }
+    }
+
+    function updateEditorTitle() {
+        const label = editingId ? '编辑小剧场' : mode === 'batch'
+            ? '批量新建小剧场' : '连续收录 · 本次已存 ' + savedCount + ' 篇';
+        ui.editorTitle.textContent = label + (draftError ? ' · 暂存失败' : '');
+    }
+
+    function openEditor(item = null, nextMode = 'quick', focus = true) {
+        if (saving || loading || pendingInsertTimer || !ui.editor.hidden) return;
         editingId = item?.id || null;
-        editorDrafts = [makeEditorDraft(item)];
-        ui.editorTitle.textContent = item ? '编辑小剧场' : '批量新建小剧场';
-        ui.addDraft.hidden = Boolean(item);
+        mode = item ? 'edit' : nextMode === 'batch' ? 'batch' : 'quick';
+        savedCount = 0;
+        draftError = false;
+        const recovered = readDrafts();
+        editorDrafts = recovered || [makeEditorDraft(item)];
+        const active = editorDrafts.find(d => d.expanded) || editorDrafts[0];
+        active.expanded = true;
+        ui.addDraft.hidden = mode !== 'batch';
+        ui.saveExit.hidden = mode !== 'quick';
+        updateEditorTitle();
         showView('editor');
-        renderEditorDrafts(editorDrafts[0].key);
+        rememberEditor(true);
+        renderEditorDrafts(focus ? active.key : null);
+        if (recovered) toast('已恢复未保存的草稿');
     }
 
     function makeEditorDraft(item = null) {
         return {
             key: makeId(),
+            manualTitle: Boolean(item),
             title: item?.title || '',
             category: item ? tagsInputValue(item) : '',
             content: item?.content || '',
@@ -591,6 +739,11 @@
     }
 
     function updateEditorSaveLabel() {
+        if (mode === 'quick') {
+            ui.saveEdit.textContent = '保存并继续';
+            ui.saveEdit.setAttribute('aria-label', '保存并继续');
+            return;
+        }
         if (editingId) {
             ui.saveEdit.textContent = '保存';
             ui.saveEdit.setAttribute('aria-label', '保存小剧场');
@@ -617,7 +770,7 @@
         ui.draftList.replaceChildren();
         editorDrafts.forEach((draft, index) => {
             const card = createElement('section', `tv-draft-card${draft.expanded ? ' is-expanded' : ''}${draft.content.trim() ? ' is-ready' : ''}`);
-            if (editingId) card.classList.add('is-single-edit');
+            if (mode !== 'batch') card.classList.add('is-single-edit');
             card.dataset.draftKey = draft.key;
             const header = createElement('div', 'tv-draft-header');
             const toggle = makeButton('', `打开第 ${index + 1} 篇`, 'tv-draft-toggle');
@@ -629,19 +782,19 @@
             summary.append(summaryTitle, summaryMeta);
             toggle.append(summary, chevron);
             const remove = makeButton('×', `删除第 ${index + 1} 个输入框`, 'tv-draft-remove');
-            remove.hidden = Boolean(editingId);
+            remove.hidden = mode !== 'batch';
             header.append(toggle, remove);
 
             const body = createElement('div', 'tv-draft-body');
             body.hidden = !draft.expanded;
             const nameInput = document.createElement('input');
             nameInput.className = 'tv-input';
-            nameInput.placeholder = '给它起个名字';
+            nameInput.placeholder = '标题可留空，自动识别首行 # 标题';
             nameInput.maxLength = 120;
             nameInput.value = draft.title;
             const categoryInput = document.createElement('input');
             categoryInput.className = 'tv-input';
-            categoryInput.placeholder = '标签，用逗号分开：剧情，现代，甜宠';
+            categoryInput.placeholder = '标签可留空，多个标签用逗号分开';
             categoryInput.setAttribute('list', 'tv-category-options');
             categoryInput.maxLength = 240;
             categoryInput.value = draft.category;
@@ -650,7 +803,8 @@
             contentInput.placeholder = '点这里，从输入法的剪贴板粘贴…';
             contentInput.value = draft.content;
             body.append(nameInput, categoryInput, contentInput);
-            card.append(header, body);
+            if (mode === 'batch') card.appendChild(header);
+            card.appendChild(body);
             ui.draftList.appendChild(card);
 
             const refreshSummary = () => {
@@ -659,8 +813,10 @@
                 summaryTitle.textContent = draftSummaryTitle(draft, index);
                 summaryMeta.textContent = draftSummaryMeta(draft);
                 updateEditorSaveLabel();
+                persistDrafts();
             };
             nameInput.addEventListener('input', () => {
+                draft.manualTitle = true;
                 draft.title = nameInput.value;
                 refreshSummary();
             });
@@ -680,12 +836,17 @@
             });
             contentInput.addEventListener('input', () => {
                 draft.content = contentInput.value;
+                if (!draft.manualTitle) {
+                    draft.title = headingOf(draft.content);
+                    nameInput.value = draft.title;
+                }
                 refreshSummary();
             });
             toggle.addEventListener('click', () => {
                 const shouldExpand = !draft.expanded;
                 for (const entry of editorDrafts) entry.expanded = false;
                 draft.expanded = shouldExpand;
+                persistDrafts();
                 renderEditorDrafts(shouldExpand ? draft.key : null);
             });
             remove.addEventListener('click', () => removeEditorDraft(draft.key));
@@ -709,7 +870,7 @@
     }
 
     function addEditorDraft() {
-        if (editingId) return;
+        if (mode !== 'batch' || saving) return;
         if (editorDrafts.length >= MAX_BATCH_DRAFTS) {
             toast(`一次最多添加 ${MAX_BATCH_DRAFTS} 个输入框`, 'info');
             return;
@@ -717,18 +878,21 @@
         for (const draft of editorDrafts) draft.expanded = false;
         const draft = makeEditorDraft();
         editorDrafts.push(draft);
+        persistDrafts();
         renderEditorDrafts(draft.key);
     }
 
     function removeEditorDraft(key) {
         const index = editorDrafts.findIndex(draft => draft.key === key);
-        if (index < 0) return;
+        if (index < 0 || saving) return;
+        if (draftHasText(editorDrafts[index]) && !window.confirm('移除这一篇未保存的草稿？')) return;
         editorDrafts.splice(index, 1);
         if (!editorDrafts.length) editorDrafts.push(makeEditorDraft());
         if (!editorDrafts.some(draft => draft.expanded)) {
             editorDrafts[Math.min(index, editorDrafts.length - 1)].expanded = true;
         }
         const active = editorDrafts.find(draft => draft.expanded);
+        persistDrafts();
         renderEditorDrafts(active?.key || null);
     }
 
@@ -736,17 +900,26 @@
         editingId = null;
         editorDrafts = [];
         ui.draftList?.replaceChildren();
+        rememberEditor(false);
+    }
+
+    function leaveEditor() {
+        if (saving) return false;
+        if (editorDrafts.some(draftHasText) && !persistDrafts() &&
+            !window.confirm('暂存失败，离开会丢失未保存的修改。仍要离开吗？')) return false;
+        clearEditor();
+        return true;
     }
 
     function cancelEditor() {
-        clearEditor();
-        showView('list');
+        if (leaveEditor()) showView('list');
     }
 
-    async function saveEditor(event) {
+    async function saveEditor(event, keepOpen = false) {
         event.preventDefault();
-        const validDrafts = validEditorDrafts();
-        if (!validDrafts.length) {
+        if (saving || ui.editor.hidden) return;
+        const valid = validEditorDrafts();
+        if (!valid.length) {
             toast('还没有可以保存的正文呀', 'error');
             const first = editorDrafts[0];
             if (first) {
@@ -757,52 +930,84 @@
         }
 
         const old = editingId ? items.find(item => item.id === editingId) : null;
+        if (editingId && !old) {
+            toast('原篇目不存在，未保存修改', 'error');
+            return;
+        }
+        const seen = new Set(items.filter(x => x.id !== editingId).map(x => x.content.trim()));
+        let repeated = 0;
+        for (const draft of valid) {
+            const body = draft.content.trim();
+            if (seen.has(body)) repeated++;
+            seen.add(body);
+        }
+        if (repeated && !window.confirm('发现 ' + repeated + ' 篇相同正文，仍要保存吗？')) return;
+
         const baseTime = Date.now();
-        const nextItems = validDrafts.map((draft, index) => {
+        const nextItems = valid.map((draft, index) => {
             const now = new Date(baseTime - index).toISOString();
             const tags = normalizeTags(draft.category);
             return {
-                id: old?.id || makeId(),
+                ...old,
+                id: old?.id || draft.key,
                 title: draft.title.trim() || '未命名小剧场',
                 category: tags[0],
                 tags,
-                content: draft.content.trim(),
+                content: draft.content,
                 played: old?.played === true,
                 playedAt: old?.playedAt || null,
                 createdAt: old?.createdAt || now,
                 updatedAt: now,
             };
         });
-        const skipped = editorDrafts.length - validDrafts.length;
-        ui.saveEdit.disabled = true;
-        ui.addDraft.disabled = true;
+        const skipped = editorDrafts.length - valid.length;
+        saving = true;
+        ui.menu.hidden = true;
+        ui.editor.inert = true;
+        ui.saveExit.disabled = ui.saveEdit.disabled = true;
         ui.saveEdit.textContent = '保存中…';
-
         try {
-            if (old) await putItem(nextItems[0]);
-            else await putItems(nextItems);
-            items = await getAllItems();
-            rebuildSearchCache();
-            clearEditor();
-            refreshCategories();
-            expandedId = old ? nextItems[0].id : null;
-            showView('list');
-            requestAnimationFrame(() => {
-                [...ui.list.querySelectorAll('.tv-row')]
-                    .find(row => row.dataset.id === nextItems[0].id)
-                    ?.scrollIntoView({ block: 'nearest' });
-            });
-            toast(old
-                ? '修改已保存'
-                : `已保存 ${nextItems.length} 篇${skipped ? `，跳过 ${skipped} 个空白` : ''}`);
+            await putItems(nextItems, !old);
         } catch (error) {
-            console.error(`[${EXTENSION_ID}]`, error);
-            toast('保存失败，请导出备份后重试', 'error');
+            console.error('[' + EXTENSION_ID + ']', error);
+            toast('保存失败，原文仍在，请重试', 'error');
+            return;
         } finally {
-            ui.saveEdit.disabled = false;
-            ui.addDraft.disabled = false;
-            if (!ui.editor.hidden) updateEditorSaveLabel();
+            saving = false;
+            ui.editor.inert = false;
+            ui.saveExit.disabled = ui.saveEdit.disabled = false;
+            updateEditorSaveLabel();
         }
+
+        const changed = new Set(nextItems.map(item => item.id));
+        items = [...nextItems, ...items.filter(item => !changed.has(item.id))];
+        rebuildSearchCache();
+        refreshCategories();
+        forgetDraft();
+        draftError = false;
+        if (keepOpen && mode === 'quick') {
+            savedCount++;
+            ui.count.textContent = items.length + ' 篇';
+            const blank = makeEditorDraft();
+            editorDrafts = [blank];
+            updateEditorTitle();
+            rememberEditor(true);
+            renderEditorDrafts(blank.key);
+            ui.editor.scrollTop = 0;
+            toast('已收录，可以继续粘贴');
+            return;
+        }
+
+        clearEditor();
+        expandedId = old ? old.id : null;
+        showView('list');
+        requestAnimationFrame(() => {
+            [...ui.list.querySelectorAll('.tv-row')]
+                .find(row => row.dataset.id === nextItems[0].id)
+                ?.scrollIntoView({ block: 'nearest' });
+        });
+        toast(old ? '修改已保存' : '已保存 ' + nextItems.length + ' 篇' +
+            (skipped ? '，跳过 ' + skipped + ' 个空白' : ''));
     }
 
     function rebuildSearchCache() {
@@ -828,14 +1033,17 @@
     }
 
     function filteredItems() {
-        const query = ui.search.value.trim().toLocaleLowerCase('zh-CN');
+        const terms = ui.search.value.trim().toLocaleLowerCase('zh-CN').split(/\s+/);
         const category = ui.categoryFilter.value;
         const status = ui.statusFilter.value;
         return items
             .filter(item => !category || getItemTags(item).includes(category))
-            .filter(item => !status || (status === 'played') === (item.played === true))
-            .filter(item => !query || searchCache.get(item.id)?.includes(query))
-            .sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)));
+            .filter(item => status === 'favorite' ? item.favorite :
+                !status || (status === 'played') === (item.played === true))
+            .filter(item => terms.every(term => searchCache.get(item.id)?.includes(term)))
+            .sort((a, b) => oldestFirst
+                ? String(a.createdAt).localeCompare(String(b.createdAt))
+                : String(b.updatedAt).localeCompare(String(a.updatedAt)));
     }
 
     function renderList() {
@@ -1144,31 +1352,34 @@
         );
         const edit = makeButton('编辑', '编辑小剧场', 'tv-button tv-muted');
         const remove = makeButton('删除', '删除小剧场', 'tv-button tv-danger');
-        actions.append(togglePlayed, edit, remove);
+        const favorite = makeButton(item.favorite ? '★' : '☆', item.favorite ? '取消收藏' : '收藏', 'tv-button tv-muted');
+        favorite.setAttribute('aria-pressed', String(Boolean(item.favorite)));
+        actions.append(togglePlayed, favorite, edit, remove);
         body.append(allTags, content, actions);
 
         row.append(open, insert, body);
         open.addEventListener('click', () => toggleExpandedRow(row, item.id));
         insert.addEventListener('click', () => insertIntoPrompt(item.content, insert));
-        togglePlayed.addEventListener('click', () => void togglePlayedState(item, row));
+        togglePlayed.addEventListener('click', () => void toggleState(item, row, 'played'));
+        favorite.addEventListener('click', () => void toggleState(item, row, 'favorite'));
         edit.addEventListener('click', () => openEditor(item));
         remove.addEventListener('click', () => void deleteScene(item));
         return row;
     }
 
-    async function togglePlayedState(item, row) {
+    async function toggleState(item, row, field) {
+        if (saving || loading || pendingInsertTimer) return;
+        saving = true;
         const played = item.played !== true;
         const listScrollTop = ui.list?.scrollTop || 0;
         const rowTop = row?.getBoundingClientRect().top ?? null;
         const contentScrollTop = row?.querySelector('.tv-row-content')?.scrollTop || 0;
         try {
-            await putItem({
-                ...item,
-                played,
-                playedAt: played ? new Date().toISOString() : null,
-            });
-            items = await getAllItems();
-            rebuildSearchCache();
+            const updated = field === 'favorite'
+                ? { ...item, favorite: !item.favorite }
+                : { ...item, played, playedAt: played ? new Date().toISOString() : null };
+            await putItem(updated);
+            Object.assign(item, updated);
             renderList();
             const nextRow = [...ui.list.querySelectorAll('.tv-row')]
                 .find(candidate => candidate.dataset.id === item.id);
@@ -1181,10 +1392,13 @@
                 // The card can disappear under a status filter; keep the list itself in place.
                 ui.list.scrollTop = listScrollTop;
             }
-            toast(played ? '已经标记为玩过' : '已经改回没玩过');
+            toast(field === 'favorite' ? (item.favorite ? '已收藏' : '已取消收藏')
+                : (played ? '已经标记为玩过' : '已经改回没玩过'));
         } catch (error) {
             console.error(`[${EXTENSION_ID}]`, error);
             toast('状态保存失败', 'error');
+        } finally {
+            saving = false;
         }
     }
 
@@ -1209,7 +1423,7 @@
     }
 
     function insertIntoPrompt(content, button) {
-        if (pendingInsertTimer) return;
+        if (pendingInsertTimer || saving || loading) return;
         const textarea = document.querySelector('#send_textarea')
             || document.querySelector('#send_form textarea')
             || document.querySelector('textarea[name="prompt"]');
@@ -1245,18 +1459,51 @@
     }
 
     async function deleteScene(item) {
-        if (!window.confirm(`确定删除“${item.title}”吗？`)) return;
+        if (saving || loading || pendingInsertTimer || !window.confirm(`确定删除“${item.title}”及其编辑草稿吗？`)) return;
+        saving = true;
         try {
             await removeItem(item.id);
-            items = await getAllItems();
+            lastDeleted = item;
+            items = items.filter(entry => entry.id !== item.id);
             rebuildSearchCache();
             if (expandedId === item.id) expandedId = null;
             refreshCategories();
             showView('list');
-            toast('已删除');
+            try {
+                localStorage.removeItem(DRAFT_PREFIX + 'edit:' + item.id);
+                toast('已删除，可在 ⋯ 中撤销');
+            } catch {
+                toast('已删除，编辑草稿未能清除', 'error');
+            }
         } catch (error) {
             console.error(`[${EXTENSION_ID}]`, error);
             toast('删除失败', 'error');
+        } finally {
+            saving = false;
+        }
+    }
+
+    async function undoDelete() {
+        if (saving || !lastDeleted || !ui.editor.hidden) return;
+        saving = true;
+        try {
+            const restored = lastDeleted;
+            if (items.some(item => item.id === restored.id)) {
+                toast('已有同编号篇目，未覆盖', 'error');
+                return;
+            }
+            await putItems([restored], true);
+            items.push(restored);
+            lastDeleted = null;
+            rebuildSearchCache();
+            refreshCategories();
+            renderList();
+            toast('已撤销删除');
+        } catch (error) {
+            console.error(error);
+            toast('恢复失败，请重试', 'error');
+        } finally {
+            saving = false;
         }
     }
 
@@ -1285,38 +1532,44 @@
     async function importBackup(event) {
         const file = event.target.files?.[0];
         event.target.value = '';
-        if (!file) return;
+        if (!file || saving || !ui.editor.hidden) return;
+        saving = true;
         try {
             const parsed = JSON.parse(await file.text());
             const incoming = Array.isArray(parsed) ? parsed : parsed.items;
             if (!Array.isArray(incoming)) throw new Error('Invalid backup');
-            let imported = 0;
+            const incomingItems = [];
             for (const raw of incoming) {
                 if (!raw || typeof raw.content !== 'string' || !raw.content.trim()) continue;
                 const now = new Date().toISOString();
                 const tags = normalizeTags(raw.tags, raw.category || '未分类');
-                await putItem({
-                    id: typeof raw.id === 'string' ? raw.id : makeId(),
+                incomingItems.push({
+                    id: typeof raw.id === 'string' && raw.id ? raw.id : makeId(),
                     title: String(raw.title || '未命名小剧场').slice(0, 120),
                     category: tags[0],
                     tags,
-                    content: raw.content.trim(),
+                    content: raw.content,
+                    favorite: raw.favorite === true,
                     played: raw.played === true,
                     playedAt: raw.played === true && raw.playedAt ? raw.playedAt : null,
                     createdAt: raw.createdAt || now,
                     updatedAt: raw.updatedAt || now,
                 });
-                imported += 1;
             }
-            items = await getAllItems();
+            await putItems(incomingItems);
+            const byId = new Map(items.map(item => [item.id, item]));
+            for (const item of incomingItems) byId.set(item.id, item);
+            items = [...byId.values()];
             rebuildSearchCache();
             refreshCategories();
             visibleLimit = PAGE_SIZE;
             showView('list');
-            toast(`成功导入 ${imported} 篇`);
+            toast(`成功导入 ${incomingItems.length} 篇`);
         } catch (error) {
             console.error(`[${EXTENSION_ID}]`, error);
-            toast('这个备份文件读不出来', 'error');
+            toast('导入失败，请检查备份文件和浏览器存储空间', 'error');
+        } finally {
+            saving = false;
         }
     }
 
@@ -1330,7 +1583,7 @@
             observer.observe(document.body, { childList: true, subtree: true });
             setTimeout(() => observer.disconnect(), 30000);
         }
-        console.info(`[${EXTENSION_ID}] ready v0.6.4`);
+        console.info(`[${EXTENSION_ID}] ready v0.7.0`);
     }
 
     if (document.readyState === 'loading') {
