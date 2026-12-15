@@ -807,3 +807,96 @@
     .tv-sheet,
     .tv-toast { transition: none !important; }
 }
+
+
+/* In-flow tag controls keep the editor and the list usable on touch screens. */
+#tv-overlay .tv-tag-strip[hidden],
+#tv-overlay .tv-filter-box[hidden],
+#tv-overlay .tv-row.is-expanded .tv-row-preview,
+#tv-overlay .tv-row-preview:empty {
+    display: none !important;
+}
+
+#tv-overlay .tv-category-filter {
+    text-align: left;
+    overflow: hidden;
+    white-space: nowrap;
+    cursor: pointer;
+}
+
+#tv-overlay .tv-tag-editor,
+#tv-overlay .tv-filter-box {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 6px;
+    min-width: 0;
+}
+
+#tv-overlay .tv-filter-box {
+    grid-column: 1 / -1;
+}
+
+#tv-overlay .tv-tag-entry {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 6px;
+    align-items: center;
+}
+
+#tv-overlay .tv-tag-entry .tv-input {
+    margin: 0;
+    width: 100%;
+    box-sizing: border-box;
+}
+
+#tv-overlay .tv-tag-strip {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+    max-height: 110px;
+    max-height: min(110px, 18dvh);
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    scrollbar-width: thin;
+    scroll-margin-bottom: 76px;
+}
+
+#tv-overlay .tv-tag-choice {
+    cursor: pointer;
+    margin: 0;
+    padding: 4px 10px;
+    min-height: 32px;
+    max-width: 100%;
+    overflow-wrap: anywhere;
+    white-space: normal;
+    border-radius: 9px;
+    border: 1px solid var(--tv-border);
+    background: var(--tv-soft);
+    color: var(--tv-text);
+    font: inherit;
+    font-size: 13px;
+    touch-action: manipulation;
+}
+
+#tv-overlay .tv-tag-choice[aria-pressed="true"],
+#tv-overlay .tv-tag-picked {
+    border-color: var(--tv-accent);
+    background: color-mix(in srgb, var(--tv-accent) 15%, var(--tv-card));
+}
+
+#tv-overlay .tv-tag-choice[aria-pressed]::before {
+    content: '✓ ';
+    visibility: hidden;
+}
+
+#tv-overlay .tv-tag-choice[aria-pressed="true"]::before { visibility: visible; }
+
+#tv-overlay .tv-filter-actions {
+    display: flex;
+    gap: 6px;
+    align-items: center;
+    font-size: 12px;
+}
+
+#tv-overlay .tv-filter-actions span { margin-right: auto; }
+#tv-overlay .tv-tag-empty { font-size: 12px; }

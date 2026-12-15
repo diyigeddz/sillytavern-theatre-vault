@@ -30,6 +30,8 @@
     let dbPromise;
     let useFallbackStorage = false;
     let items = [];
+    let categories = [];
+    const selectedTags = new Set();
     let editingId = null;
     let editorDrafts = [];
     let expandedId = null;
@@ -127,7 +129,7 @@
         const tags = [];
         const seen = new Set();
         for (const raw of source) {
-            const tag = String(raw || '').trim().slice(0, 32);
+            const tag = Array.from(String(raw || '').trim()).slice(0, 32).join('');
             const key = tag.toLocaleLowerCase('zh-CN');
             if (!tag || seen.has(key)) continue;
             tags.push(tag);
@@ -144,6 +146,124 @@
     function tagsInputValue(item) {
         const tags = getItemTags(item);
         return tags.length === 1 && tags[0] === '未分类' ? '' : tags.join('，');
+    }
+
+    const tagKey = tag => tag.trim().toLocaleLowerCase('zh-CN');
+
+    function parseLabels(value) {
+        const distinct = new Map();
+        for (const part of value.split(/[，,、;；\r\n]+/)) {
+            const tag = part.trim();
+            if (tag && !distinct.has(tagKey(tag))) distinct.set(tagKey(tag), tag);
+        }
+        return [...distinct.values()];
+    }
+
+    function invalidLabels(tags) {
+        if (tags.length > 12) return '每篇最多 12 个标签';
+        if (tags.some(t => Array.from(t).length > 32)) return '每个标签最多 32 个字';
+        return '';
+    }
+
+    // Use a real button per option. A native datalist replaces the entire
+    // value on Android and its popup can obscure the content field.
+    function labelOptions(container, labels, selected, change) {
+        container.replaceChildren();
+        for (const tag of labels) {
+            const button = makeButton(tag, tag, 'tv-tag-choice');
+            button.setAttribute('aria-pressed', String(selected(tag)));
+            button.addEventListener('click', () => {
+                change(tag);
+                button.setAttribute('aria-pressed', String(selected(tag)));
+            });
+            container.appendChild(button);
+        }
+        if (!labels.length) container.appendChild(createElement('span', 'tv-tag-empty', '还没有标签'));
+    }
+
+    function buildTagEditor(draft, onChange) {
+        const root = createElement('div', 'tv-tag-editor');
+        const picked = createElement('div', 'tv-tag-strip');
+        const entry = createElement('div', 'tv-tag-entry');
+        const input = createElement('input', 'tv-input');
+        input.placeholder = '输入标签，逗号或回车添加';
+        input.setAttribute('aria-label', '输入标签，可留空');
+        input.autocomplete = 'off';
+        input.enterKeyHint = 'done';
+        const choose = makeButton('选标签 ▾', '选择已有标签', 'tv-button tv-muted');
+        const options = createElement('div', 'tv-tag-strip tv-tag-choices');
+        options.hidden = true;
+        choose.setAttribute('aria-expanded', 'false');
+        entry.append(input, choose);
+        root.append(entry, options, picked);
+
+        let tags = parseLabels(draft.category);
+        const has = tag => tags.some(t => tagKey(t) === tagKey(tag));
+        const combined = () => parseLabels([...tags, input.value].join('，'));
+
+        function sync() {
+            // Preserve unfinished typing on save, on close and on a tab reload.
+            draft.category = combined().join('，');
+            onChange();
+        }
+
+        function paint() {
+            picked.replaceChildren();
+            picked.hidden = tags.length === 0;
+            for (const tag of tags) {
+                const chip = makeButton(tag + ' ×', '移除标签 ' + tag, 'tv-tag-choice tv-tag-picked');
+                chip.addEventListener('click', () => toggle(tag));
+                picked.appendChild(chip);
+            }
+            for (const b of options.querySelectorAll('.tv-tag-choice')) {
+                b.setAttribute('aria-pressed', String(has(b.textContent)));
+            }
+        }
+
+        function commit(next, removing = false) {
+            const error = invalidLabels(next);
+            if (error && !removing) {
+                toast(error, 'error');
+                return;
+            }
+            tags = next;
+            input.value = '';
+            paint();
+            sync();
+        }
+
+        function toggle(tag) {
+            const next = combined();
+            if (has(tag)) commit(next.filter(t => tagKey(t) !== tagKey(tag)), true);
+            else commit(parseLabels([...next, tag].join('，')));
+        }
+
+        choose.addEventListener('click', () => {
+            options.hidden = !options.hidden;
+            choose.setAttribute('aria-expanded', String(!options.hidden));
+            choose.textContent = options.hidden ? '选标签 ▾' : '收起 ▴';
+            if (options.hidden) return;
+            const known = new Map(categories.filter(t => t !== '未分类').map(t => [tagKey(t), t]));
+            for (const entry of editorDrafts) {
+                for (const t of parseLabels(entry.category)) {
+                    if (!known.has(tagKey(t))) known.set(tagKey(t), t);
+                }
+            }
+            labelOptions(options, [...known.values()], has, toggle);
+            requestAnimationFrame(() => options.scrollIntoView({ block: 'nearest' }));
+        });
+        input.addEventListener('input', event => {
+            if (!event.isComposing && /[，,、;；]\s*$/.test(input.value) && !invalidLabels(combined())) {
+                commit(combined());
+            } else sync();
+        });
+        input.addEventListener('keydown', event => {
+            if (event.key !== 'Enter' || event.isComposing || event.keyCode === 229) return;
+            event.preventDefault();
+            commit(combined());
+        });
+        paint();
+        return { root, input };
     }
 
     function makeId() {
@@ -347,9 +467,18 @@
         search.type = 'search';
         search.placeholder = '搜索名称或正文…';
         search.setAttribute('aria-label', '搜索小剧场');
-        const categoryFilter = document.createElement('select');
-        categoryFilter.className = 'tv-category-filter';
-        categoryFilter.setAttribute('aria-label', '按标签筛选');
+        const categoryFilter = makeButton('全部 ▾', '按标签筛选', 'tv-category-filter');
+        const filterBox = createElement('div', 'tv-filter-box');
+        filterBox.id = 'tv-filter-box';
+        filterBox.hidden = true;
+        categoryFilter.setAttribute('aria-expanded', 'false');
+        categoryFilter.setAttribute('aria-controls', filterBox.id);
+        const filterTags = createElement('div', 'tv-tag-strip tv-tag-choices');
+        const filterActions = createElement('div', 'tv-filter-actions');
+        const clearTags = makeButton('清空', '清空标签筛选', 'tv-button tv-muted');
+        const finishTags = makeButton('完成', '收起标签筛选', 'tv-button tv-muted');
+        filterActions.append(createElement('span', '', '同时包含所选标签'), clearTags, finishTags);
+        filterBox.append(filterTags, filterActions);
         const statusFilter = document.createElement('select');
         statusFilter.className = 'tv-status-filter';
         statusFilter.setAttribute('aria-label', '按游玩状态筛选');
@@ -359,7 +488,7 @@
             new Option('玩过', 'played'),
             new Option('收藏', 'favorite'),
         );
-        tools.append(search, categoryFilter, statusFilter);
+        tools.append(search, categoryFilter, statusFilter, filterBox);
 
         const main = createElement('main', 'tv-main');
         // The tools row disappears in the editor. Keep the scroll area in the flexible track.
@@ -370,15 +499,13 @@
         editor.hidden = true;
         const editorTitle = createElement('div', 'tv-editor-title', '新建小剧场');
         const draftList = createElement('div', 'tv-draft-list');
-        const categoryOptions = document.createElement('datalist');
-        categoryOptions.id = 'tv-category-options';
         const editorActions = createElement('div', 'tv-editor-actions');
         const cancelEdit = makeButton('返回', '保留草稿并返回', 'tv-button tv-muted');
         const addDraft = makeButton('＋ 再加一篇', '继续添加小剧场', 'tv-button tv-add-draft', 'button');
         const saveEdit = makeButton('保存全部', '保存小剧场', 'tv-button tv-accent', 'submit');
         const saveExit = makeButton('保存并退出', '保存并退出', 'tv-button tv-muted');
         editorActions.append(cancelEdit, addDraft, saveExit, saveEdit);
-        editor.append(editorTitle, draftList, categoryOptions, editorActions);
+        editor.append(editorTitle, draftList, editorActions);
 
         const fileInput = document.createElement('input');
         fileInput.type = 'file';
@@ -400,7 +527,8 @@
             search,
             categoryFilter,
             statusFilter,
-            categoryOptions,
+            filterBox,
+            filterTags,
             menu,
             main,
             list,
@@ -418,6 +546,7 @@
         overlay.addEventListener('cancel', event => {
             event.preventDefault();
             if (!menu.hidden) menu.hidden = true;
+            else if (!filterBox.hidden) setFilterOpen(false);
             else if (!editor.hidden) cancelEditor();
             else closeVault();
         });
@@ -432,6 +561,7 @@
         menuButton.addEventListener('click', event => {
             event.stopPropagation();
             if (saving || loading || pendingInsertTimer) return;
+            if (!filterBox.hidden) setFilterOpen(false);
             batchButton.hidden = importButton.hidden = orderButton.hidden = !editor.hidden;
             undoButton.hidden = !editor.hidden || !lastDeleted;
             discardButton.hidden = editor.hidden;
@@ -483,14 +613,14 @@
             clearTimeout(searchTimer);
             searchTimer = setTimeout(renderList, 160);
         });
-        categoryFilter.addEventListener('change', () => {
-            visibleLimit = PAGE_SIZE;
-            renderList();
+        categoryFilter.addEventListener('click', () => setFilterOpen(filterBox.hidden));
+        finishTags.addEventListener('click', () => setFilterOpen(false));
+        clearTags.addEventListener('click', () => {
+            selectedTags.clear();
+            refreshCategories();
+            applyFilters();
         });
-        statusFilter.addEventListener('change', () => {
-            visibleLimit = PAGE_SIZE;
-            renderList();
-        });
+        statusFilter.addEventListener('change', applyFilters);
         setupMobileSheetDrag(handle);
         const refitForViewport = () => {
             if (!ui.list?.hidden) scheduleMobileSheetFit();
@@ -502,6 +632,7 @@
             if (event.key !== 'Escape' || !overlay.classList.contains('is-open')) return;
             event.preventDefault();
             if (!menu.hidden) menu.hidden = true;
+            else if (!filterBox.hidden) setFilterOpen(false);
             else if (!editor.hidden) cancelEditor();
             else closeVault();
         });
@@ -600,6 +731,7 @@
         // The add button's display:grid can override the native hidden attribute.
         if (ui.addButton.hidden) ui.addButton.style.display = 'none';
         else ui.addButton.style.removeProperty('display');
+        if (!ui.filterBox.hidden) setFilterOpen(false);
         ui.tools.hidden = view !== 'list';
         ui.list.hidden = view !== 'list';
         ui.editor.hidden = view !== 'editor';
@@ -792,17 +924,12 @@
             nameInput.placeholder = '标题可留空，自动识别首行 # 标题';
             nameInput.maxLength = 120;
             nameInput.value = draft.title;
-            const categoryInput = document.createElement('input');
-            categoryInput.className = 'tv-input';
-            categoryInput.placeholder = '标签可留空，多个标签用逗号分开';
-            categoryInput.setAttribute('list', 'tv-category-options');
-            categoryInput.maxLength = 240;
-            categoryInput.value = draft.category;
+            const tagEditor = buildTagEditor(draft, () => refreshSummary());
             const contentInput = document.createElement('textarea');
             contentInput.className = 'tv-content-input';
             contentInput.placeholder = '点这里，从输入法的剪贴板粘贴…';
             contentInput.value = draft.content;
-            body.append(nameInput, categoryInput, contentInput);
+            body.append(nameInput, tagEditor.root, contentInput);
             if (mode === 'batch') card.appendChild(header);
             card.appendChild(body);
             ui.draftList.appendChild(card);
@@ -821,18 +948,9 @@
                 refreshSummary();
             });
             nameInput.addEventListener('keydown', event => {
-                if (event.key !== 'Enter') return;
+                if (event.key !== 'Enter' || event.isComposing || event.keyCode === 229) return;
                 event.preventDefault();
-                categoryInput.focus();
-            });
-            categoryInput.addEventListener('input', () => {
-                draft.category = categoryInput.value;
-                refreshSummary();
-            });
-            categoryInput.addEventListener('keydown', event => {
-                if (event.key !== 'Enter') return;
-                event.preventDefault();
-                contentInput.focus();
+                tagEditor.input.focus();
             });
             contentInput.addEventListener('input', () => {
                 draft.content = contentInput.value;
@@ -915,6 +1033,70 @@
         if (leaveEditor()) showView('list');
     }
 
+    // A normalized edit distance of at most 10%. Compare Unicode code points
+    // (including emoji), not UTF-16 halves. The original content stays untouched.
+    function comparableBody(content) {
+        const original = content.trim();
+        const body = original.replace(/^#{1,6}[ \t]+[^\r\n]*\r?\n/, '').trim() || original;
+        return body.normalize('NFKC').replace(/\s+/g, '');
+    }
+
+    function similarBody(left, right) {
+        const maxEdits = Math.floor(Math.max(left.length, right.length) / 10);
+        if (!maxEdits || Math.abs(left.length - right.length) > maxEdits) return false;
+
+        let start = 0;
+        let m = left.length;
+        let n = right.length;
+        while (start < m && start < n && left[start] === right[start]) start++;
+        while (start < m && start < n && left[m - 1] === right[n - 1]) { m--; n--; }
+        m -= start;
+        n -= start;
+        if (Math.max(m, n) <= maxEdits) return true;
+
+        // Banded Levenshtein: paths outside this diagonal strip already exceed
+        // the threshold. Keep two rows and stop as soon as no path can qualify.
+        let prev = new Uint32Array(n + 1);
+        let curr = new Uint32Array(n + 1);
+        const over = maxEdits + 1;
+        for (let j = 0; j <= Math.min(n, maxEdits + 1); j++) prev[j] = j;
+        for (let i = 1; i <= m; i++) {
+            const lo = Math.max(1, i - maxEdits);
+            const hi = Math.min(n, i + maxEdits);
+            curr[lo - 1] = lo === 1 ? i : over;
+            if (hi < n) curr[hi + 1] = over;
+            let best = curr[lo - 1];
+            for (let j = lo; j <= hi; j++) {
+                const cost = left[start + i - 1] === right[start + j - 1] ? 0 : 1;
+                curr[j] = Math.min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost);
+                best = Math.min(best, curr[j]);
+            }
+            if (best > maxEdits) return false;
+            const swap = prev;
+            prev = curr;
+            curr = swap;
+        }
+        return prev[n] <= maxEdits;
+    }
+
+    function duplicateChecker(existing) {
+        const seen = new Map();
+        function add(item, seed = false) {
+            const body = comparableBody(item.content);
+            if (seen.has(body)) return seen.get(body).item;
+            const chars = Array.from(body);
+            if (!seed) {
+                for (const previous of seen.values()) {
+                    if (similarBody(chars, previous.chars)) return previous.item;
+                }
+            }
+            seen.set(body, { item, chars });
+            return null;
+        }
+        for (const item of existing) add(item, true);
+        return add;
+    }
+
     async function saveEditor(event, keepOpen = false) {
         event.preventDefault();
         if (saving || ui.editor.hidden) return;
@@ -934,14 +1116,23 @@
             toast('原篇目不存在，未保存修改', 'error');
             return;
         }
-        const seen = new Set(items.filter(x => x.id !== editingId).map(x => x.content.trim()));
-        let repeated = 0;
+        const check = duplicateChecker(items.filter(x => x.id !== editingId));
+        const repeated = [];
         for (const draft of valid) {
-            const body = draft.content.trim();
-            if (seen.has(body)) repeated++;
-            seen.add(body);
+            const error = invalidLabels(parseLabels(draft.category));
+            if (error) {
+                for (const entry of editorDrafts) entry.expanded = entry === draft;
+                renderEditorDrafts();
+                toast(error, 'error');
+                return;
+            }
+            const match = check(draft);
+            if (match) repeated.push(match.title || '未命名小剧场');
         }
-        if (repeated && !window.confirm('发现 ' + repeated + ' 篇相同正文，仍要保存吗？')) return;
+        if (repeated.length) {
+            const names = repeated.slice(0, 3).join('、');
+            if (!window.confirm(`发现 ${repeated.length} 篇正文相似度达到 90%，与「${names}」等篇目相似。仍要保存全部吗？取消会保留草稿。`)) return;
+        }
 
         const baseTime = Date.now();
         const nextItems = valid.map((draft, index) => {
@@ -1017,27 +1208,57 @@
         }
     }
 
-    function refreshCategories() {
-        const selected = ui.categoryFilter.value;
-        const categories = [...new Set(items.flatMap(item => getItemTags(item)))]
-            .sort((a, b) => a.localeCompare(b, 'zh-CN'));
+    function setFilterOpen(open) {
+        ui.filterBox.hidden = !open;
+        ui.categoryFilter.setAttribute('aria-expanded', String(open));
+        scheduleMobileSheetFit();
+    }
 
-        ui.categoryFilter.replaceChildren();
-        ui.categoryFilter.appendChild(new Option('全部', ''));
-        ui.categoryOptions.replaceChildren();
-        for (const category of categories) {
-            ui.categoryFilter.appendChild(new Option(category, category));
-            ui.categoryOptions.appendChild(new Option(category, category));
+    function updateFilterLabel() {
+        const labels = categories.filter(t => selectedTags.has(tagKey(t)));
+        ui.categoryFilter.textContent = labels.length > 1 ? '标签 · ' + labels.length : (labels[0] || '全部') + ' ▾';
+        const title = labels.length ? '同时包含 ' + labels.join('、') : '按标签筛选';
+        ui.categoryFilter.title = title;
+        ui.categoryFilter.setAttribute('aria-label', title);
+    }
+
+    function applyFilters() {
+        updateFilterLabel();
+        visibleLimit = PAGE_SIZE;
+        ui.list.scrollTop = 0;
+        renderList();
+    }
+
+    function refreshCategories() {
+        const known = new Map();
+        for (const item of items) {
+            for (const tag of getItemTags(item)) {
+                if (!known.has(tagKey(tag))) known.set(tagKey(tag), tag);
+            }
         }
-        if (categories.includes(selected)) ui.categoryFilter.value = selected;
+        categories = [...known.values()].sort((a, b) => a.localeCompare(b, 'zh-CN'));
+        for (const key of selectedTags) {
+            if (!known.has(key)) selectedTags.delete(key);
+        }
+        updateFilterLabel();
+        labelOptions(ui.filterTags, categories, tag => selectedTags.has(tagKey(tag)), tag => {
+            const key = tagKey(tag);
+            if (selectedTags.has(key)) selectedTags.delete(key);
+            else selectedTags.add(key);
+            applyFilters();
+        });
     }
 
     function filteredItems() {
         const terms = ui.search.value.trim().toLocaleLowerCase('zh-CN').split(/\s+/);
-        const category = ui.categoryFilter.value;
+        const required = [...selectedTags];
         const status = ui.statusFilter.value;
         return items
-            .filter(item => !category || getItemTags(item).includes(category))
+            .filter(item => {
+                if (!required.length) return true;
+                const keys = getItemTags(item).map(tagKey);
+                return required.every(tag => keys.includes(tag));
+            })
             .filter(item => status === 'favorite' ? item.favorite :
                 !status || (status === 'played') === (item.played === true))
             .filter(item => terms.every(term => searchCache.get(item.id)?.includes(term)))
@@ -1297,6 +1518,29 @@
         applyMobilePosition();
     }
 
+    // These transformations affect the reading view only. Editing, insertion,
+    // backup and search always use the full original content.
+    function displayBody(item) {
+        const text = item.content;
+        const first = text.trimStart().match(/^([^\r\n]+)\r?\n([\s\S]*)$/);
+        if (!first || !first[2].trim()) return text;
+        const title = first[1].replace(/^#{1,6}\s*/, '').replace(/\s+#+$/, '').trim();
+        return title === item.title.trim() ? first[2].trimStart() : text;
+    }
+
+    function previewOf(content) {
+        // Remove only leading boilerplate, never sentences in the middle of a scene.
+        let text = content.trimStart().replace(/^#{1,6}[ \t]+[^\r\n]*\r?\n/, '');
+        const prefix = /^(?:暂停(?:当前|现在的)?(?:正文|主线|剧情|故事|对话|角色扮演){1,3}|(?:现在|请|接下来)?(?:为我|给我)?(?:生成|撰写|写|创作|输出)(?:一[篇个段则])?(?:独立于正文的?|不计入正文(?:剧情)?的?|独立的?)?(?:番外(?:故事|篇)?(?:小剧场)?|小剧场)|(?:进入|开启)\s*(?:if\s*线|小剧场)|(?:不允许|禁止|请勿|不要)(?:输出|生成)[^。！？\n]{0,70}(?:任何内容|其他内容|额外内容)|在这个番外里)[，。！：、,.!:;；\s]*/i;
+        for (let i = 0; i < 12; i++) {
+            const before = text;
+            text = text.replace(/^\s*>\s*(?:比较)?适合[^\n]{0,80}\n/, '')
+                .replace(/^[\s>`$]+/, '').replace(prefix, '');
+            if (before === text) break;
+        }
+        return Array.from(text.slice(0, 600).replace(/\s+/g, ' ').trim()).slice(0, 180).join('');
+    }
+
     function buildRow(item) {
         const row = createElement('article', 'tv-row');
         row.dataset.id = item.id;
@@ -1327,8 +1571,8 @@
         meta.append(category);
         if (tagMore) meta.append(tagMore);
         meta.append(playState, details);
-        const previewText = item.content.replace(/\s+/g, ' ').trim();
-        const preview = createElement('span', 'tv-row-preview', previewText || '（空正文）');
+        const displayed = displayBody(item);
+        const preview = createElement('span', 'tv-row-preview', previewOf(displayed));
         heading.append(name, meta, preview);
         const chevron = createElement('span', 'tv-row-chevron', '⌄');
         open.append(heading, chevron);
@@ -1343,7 +1587,7 @@
             applyTagColor(tagNode, tag);
             allTags.appendChild(tagNode);
         }
-        const content = createElement('pre', 'tv-row-content', item.content);
+        const content = createElement('pre', 'tv-row-content', displayed);
         const actions = createElement('div', 'tv-row-body-actions');
         const togglePlayed = makeButton(
             item.played === true ? '改回没玩过' : '标记为玩过',
@@ -1539,12 +1783,26 @@
             const incoming = Array.isArray(parsed) ? parsed : parsed.items;
             if (!Array.isArray(incoming)) throw new Error('Invalid backup');
             const incomingItems = [];
+            const check = duplicateChecker(items);
+            const usedIds = new Set(items.map(item => item.id));
+            let duplicates = 0;
+            let processed = 0;
             for (const raw of incoming) {
+                // Give the mobile UI a chance to repaint during a large restore.
+                if (++processed % 20 === 0) await new Promise(resolve => setTimeout(resolve, 0));
                 if (!raw || typeof raw.content !== 'string' || !raw.content.trim()) continue;
+                if (check(raw)) {
+                    duplicates++;
+                    continue;
+                }
+                // A different scene can share an ID with an older backup.
+                // Give it a new ID instead of overwriting the current copy.
+                const id = typeof raw.id === 'string' && raw.id && !usedIds.has(raw.id) ? raw.id : makeId();
+                usedIds.add(id);
                 const now = new Date().toISOString();
                 const tags = normalizeTags(raw.tags, raw.category || '未分类');
                 incomingItems.push({
-                    id: typeof raw.id === 'string' && raw.id ? raw.id : makeId(),
+                    id,
                     title: String(raw.title || '未命名小剧场').slice(0, 120),
                     category: tags[0],
                     tags,
@@ -1556,7 +1814,7 @@
                     updatedAt: raw.updatedAt || now,
                 });
             }
-            await putItems(incomingItems);
+            await putItems(incomingItems, true);
             const byId = new Map(items.map(item => [item.id, item]));
             for (const item of incomingItems) byId.set(item.id, item);
             items = [...byId.values()];
@@ -1564,7 +1822,8 @@
             refreshCategories();
             visibleLimit = PAGE_SIZE;
             showView('list');
-            toast(`成功导入 ${incomingItems.length} 篇`);
+            const invalid = incoming.length - incomingItems.length - duplicates;
+            toast(`导入 ${incomingItems.length} 篇，跳过 ${duplicates} 篇相似` + (invalid ? `、${invalid} 篇无效` : ''));
         } catch (error) {
             console.error(`[${EXTENSION_ID}]`, error);
             toast('导入失败，请检查备份文件和浏览器存储空间', 'error');
@@ -1583,7 +1842,7 @@
             observer.observe(document.body, { childList: true, subtree: true });
             setTimeout(() => observer.disconnect(), 30000);
         }
-        console.info(`[${EXTENSION_ID}] ready v0.7.0`);
+        console.info(`[${EXTENSION_ID}] ready v0.7.1`);
     }
 
     if (document.readyState === 'loading') {
